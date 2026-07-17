@@ -1,40 +1,83 @@
-# AGENTS_NEW.md — агентская разработка Gonsul Next
+# AGENTS_NEW.md — агентская разработка нового YAML to Consul sync app
 
 ## 1. Роль агента
 
 Ты работаешь как Senior Go Developer и Software Architect.
 
-Твоя задача — развивать Gonsul как простой и надёжный инструмент синхронизации
-конфигураций в Consul KV. Главный ориентир архитектуры находится в
-`FEATURE_ARCHITECTURE.md`.
+Мы пишем новое приложение-синхронизатор с нуля. Это не развитие Gonsul и не
+портирование Gonsul один-в-один. От Gonsul берём только полезную идею: доставка
+конфигураций из YAML-файлов в Consul KV.
 
-Основная идея проекта:
+Главная задача приложения:
 
 ```text
-source repository -> decode files -> build desired KV state -> diff Consul -> apply plan
+local YAML files -> desired KV state -> diff with Consul -> dry-run or apply
 ```
 
-Не усложняй систему без необходимости. Любое изменение должно сохранять понятный
-pipeline, явные границы ответственности и тестируемость.
-
-## 2. Главные принципы
-
-- Сначала понять текущий код, потом менять.
-- Не переписывать проект целиком ради локальной задачи.
-- Не смешивать bugfix, refactoring и behavior change в одном коммите.
-- Внутренние пакеты возвращают данные и ошибки, но не завершают процесс.
-- `os.Exit` допустим только на CLI-boundary.
-- Логи и пользовательский output — разные вещи.
-- Секреты, токены, URL credentials и значения KV не должны попадать в логи.
-- Все операции, важные для диагностики, должны быть детерминированными.
-- Изменение публичного поведения требует теста и документации.
-
-## 3. Целевая архитектура
-
-Целевая структура пакетов:
+Ключевой архитектурный принцип:
 
 ```text
-cmd/gonsul
+source -> document -> kv state -> planner -> consul -> output
+```
+
+Приложение не должно смешивать чтение файлов, парсинг YAML, вычисление diff,
+вывод dry-run и запись в Consul в одном слое. Каждый этап должен быть изолирован
+и тестируем.
+
+## 2. Что мы строим
+
+Новый CLI-инструмент для синхронизации локального каталога YAML-конфигов в Consul
+KV.
+
+MVP:
+
+- читать только локальный каталог;
+- поддерживать YAML и `.yml`;
+- разворачивать YAML object в Consul KV paths;
+- хранить scalar values как строки;
+- хранить YAML arrays как compact JSON text;
+- сравнивать desired state с actual Consul state;
+- показывать dry-run;
+- применять изменения в Consul transaction batches;
+- иметь понятные typed errors и exit codes.
+
+## 3. Что не переносим из Gonsul
+
+Не переносить:
+
+- встроенный Git clone;
+- `GitSource`;
+- `POLL`;
+- `HOOK`;
+- HTTP trigger server;
+- secrets substitution;
+- Mustache rendering;
+- большой `IConfig` interface с множеством getters;
+- глобальную печать из внутренних пакетов;
+- завершение процесса из внутренних пакетов;
+- хранение base64-деталей вне Consul adapter.
+
+Если появится запрос на Git, poll, hook или secrets, это отдельная архитектурная
+задача и отдельное решение. Не добавлять заранее.
+
+## 4. Технологические решения
+
+Обязательные решения:
+
+- CLI: `cobra`;
+- logging: стандартный `log/slog`;
+- Consul: официальный HashiCorp Consul Go client;
+- config: immutable `Config` struct, а не getter interface;
+- source: только `LocalSource`;
+- tests: unit tests и integration tests через `httptest`;
+- runtime: `context.Context` на всех IO-boundary;
+- HTTP/Consul calls: timeout обязателен;
+- errors: typed errors плюс wrapping через `%w`.
+
+## 5. Целевая структура пакетов
+
+```text
+cmd/config-sync
 internal/app
 internal/config
 internal/source
@@ -43,60 +86,145 @@ internal/kv
 internal/planner
 internal/consul
 internal/output
-internal/runtime
 internal/logging
 ```
 
-Если текущий код ещё не полностью соответствует этой структуре, двигайся к ней
-постепенно. Не делай большой механический перенос пакетов без пользовательской
-ценности и тестов.
+Не создавать лишние пакеты до появления реальной ответственности.
 
-## 4. Границы ответственности
+## 6. Pipeline приложения
 
-### `cmd/gonsul`
+Основной сценарий:
 
-Только CLI-boundary:
+```text
+parse config
+create context with timeout/cancel
+read local files
+decode YAML
+flatten YAML into desired KV state
+read actual Consul KV state
+build plan
+render dry-run or apply plan
+render summary
+```
 
-- разобрать flags/env/config file;
-- собрать зависимости;
-- создать root `context.Context`;
-- вызвать application use case;
-- преобразовать ошибку в exit code.
-
-Запрещено:
-
-- держать business logic;
-- читать Consul напрямую;
-- парсить YAML/JSON;
-- выполнять sync planning.
-
-### `internal/config`
-
-Отвечает за:
-
-- типизированный immutable config;
-- defaults;
-- validation;
-- flags/env/config file precedence.
-
-Предпочтительный формат:
+Центральный use case должен оставаться прямым:
 
 ```go
-type Config struct {
-    Mode   Mode
-    Source SourceConfig
-    Consul ConsulConfig
-    Decode DecodeConfig
-    DryRun DryRunConfig
+func (s *SyncService) Sync(ctx context.Context, opts SyncOptions) (*Result, error) {
+    files, err := s.source.Files(ctx)
+    if err != nil {
+        return nil, fmt.Errorf("read source files: %w", err)
+    }
+
+    desired, err := s.documents.BuildState(files)
+    if err != nil {
+        return nil, fmt.Errorf("build desired state: %w", err)
+    }
+
+    actual, err := s.consul.GetPrefix(ctx, opts.ConsulPrefix)
+    if err != nil {
+        return nil, fmt.Errorf("load consul state: %w", err)
+    }
+
+    plan := s.planner.Plan(desired, actual, opts.Plan)
+
+    if opts.DryRun {
+        return &Result{Plan: plan}, nil
+    }
+
+    if err := s.consul.Apply(ctx, plan); err != nil {
+        return nil, fmt.Errorf("apply consul plan: %w", err)
+    }
+
+    return &Result{Plan: plan}, nil
 }
 ```
 
-Не раздувай interface с десятками getters. Interfaces нужны на границах
-инфраструктуры, а не вокруг обычных data structs.
+Если изменение усложняет этот поток, сначала объяснить зачем.
 
-### `internal/source`
+## 7. CLI слой
 
-Отвечает только за получение файлов.
+Пакет `cmd/config-sync` отвечает только за CLI.
+
+Использовать `cobra`.
+
+Команды MVP:
+
+```text
+config-sync sync
+config-sync version
+```
+
+Флаги MVP для `sync`:
+
+```text
+--source-dir
+--consul-address
+--consul-token
+--consul-prefix
+--dry-run
+--output=summary|table|json
+--allow-deletes=false|true|skip
+--timeout
+--log-level
+--log-format=text|json
+```
+
+CLI слой:
+
+- строит `config.Config`;
+- создаёт logger;
+- создаёт dependencies;
+- вызывает `app.SyncService`;
+- печатает output через `internal/output`;
+- назначает exit code.
+
+Запрещено в CLI:
+
+- парсить YAML;
+- вычислять diff;
+- вызывать Consul API напрямую;
+- держать business logic.
+
+## 8. Config
+
+Пакет `internal/config` содержит immutable config structs.
+
+Пример:
+
+```go
+type Config struct {
+    Source SourceConfig
+    Consul ConsulConfig
+    Sync   SyncConfig
+    Output OutputConfig
+    Log    LogConfig
+}
+
+type SourceConfig struct {
+    Dir        string
+    Extensions []string
+}
+
+type ConsulConfig struct {
+    Address string
+    Token   string
+    Prefix  string
+    Timeout time.Duration
+}
+```
+
+Правила:
+
+- никаких config interfaces с десятками getters;
+- validation должна быть явной;
+- defaults должны быть рядом с config loading;
+- token не логировать;
+- config object после создания не мутировать.
+
+## 9. Source
+
+Пакет `internal/source` содержит только `LocalSource`.
 
 Интерфейс:
 
@@ -104,304 +232,297 @@ type Config struct {
 type Source interface {
     Files(ctx context.Context) ([]File, error)
 }
+
+type File struct {
+    Path     string
+    RelPath  string
+    Contents []byte
+}
 ```
 
-Реализации:
+`LocalSource`:
 
-- `LocalSource`;
-- `GitSource`, если он действительно нужен.
+- рекурсивно читает `--source-dir`;
+- фильтрует `.yaml` и `.yml`;
+- возвращает стабильный порядок файлов;
+- уважает `ctx`;
+- не парсит YAML;
+- не знает про Consul.
 
-Git clone/pull/checkout не должен знать ничего о YAML, JSON, Consul, dry-run или
-секретах.
+Не добавлять GitSource.
 
-### `internal/document`
+## 10. Document builder
 
-Отвечает за decode и flatten.
+Пакет `internal/document` отвечает за YAML decode, validation и flatten.
 
-Pipeline:
+Контракт YAML:
 
-```text
-detect type -> decode -> validate root -> flatten -> serialize leaf
-```
-
-Контракт:
-
-- JSON/YAML root document должен быть object;
+- root document должен быть object;
+- object keys становятся сегментами Consul path;
 - scalar values становятся строками;
-- arrays сохраняются как compact JSON text;
-- object-as-leaf, если будет поддержан, также сериализуется JSON-кодировщиком;
-- unsupported types возвращают ошибку;
+- `null` становится строкой `null`;
+- arrays сериализуются через `encoding/json`;
 - порядок ключей детерминированный;
-- JSON не формируется вручную через string concatenation.
+- unsupported YAML types возвращают typed error.
 
-Критичное правило:
+Запрещено:
 
 ```go
-json.Marshal(...)
+fmt.Sprint(slice)
+strings.Join(...)
 ```
 
-используется для structured values. Не использовать `fmt.Sprint` как
-сериализатор данных.
+для сериализации structured values.
 
-### `internal/kv`
+Использовать:
 
-Минимальная domain-модель:
+```go
+json.Marshal(value)
+```
+
+Публичный API:
+
+```go
+type Builder struct {
+    Options Options
+}
+
+func (b *Builder) BuildState(files []source.File) (kv.State, error)
+```
+
+## 11. KV domain
+
+Пакет `internal/kv` содержит простую domain-модель.
 
 ```go
 type Key string
 type Value []byte
+
+type Entry struct {
+    Key   Key
+    Value Value
+}
+
 type State map[Key]Value
 ```
 
-Consul KV хранит bytes. Внутри приложения предпочтительнее `[]byte`, а не
-`string`, если это не ломает текущую совместимость.
+Правила:
 
-Base64 encode/decode должен жить только на Consul-boundary.
+- Consul base64 details не должны протекать сюда;
+- ordering реализовывать helper-ами, например `SortedKeys`;
+- сравнение values делать по bytes.
 
-### `internal/planner`
+## 12. Planner
 
-Чистая business logic без HTTP, Git, stdout и logger side effects.
+Пакет `internal/planner` — чистая business logic.
 
-Отвечает за:
+```go
+type DeletePolicy string
 
-- сравнение desired и actual states;
+const (
+    DeleteFalse DeletePolicy = "false"
+    DeleteTrue  DeletePolicy = "true"
+    DeleteSkip  DeletePolicy = "skip"
+)
+
+func Plan(desired kv.State, actual kv.State, opts Options) Result
+```
+
+Planner отвечает за:
+
 - inserts;
 - updates;
 - deletes;
 - counters;
 - warnings;
-- `allow-deletes=true|false|skip`;
+- delete policy;
 - deterministic ordering.
 
-Функция планирования должна быть простой для unit-тестов:
+Planner не должен:
 
-```go
-func Plan(desired kv.State, actual kv.State, opts Options) Plan
-```
+- логировать;
+- читать файлы;
+- обращаться в Consul;
+- форматировать table/json output.
 
-### `internal/consul`
+## 13. Consul adapter
 
-Только Consul client.
+Пакет `internal/consul` использует официальный HashiCorp Consul Go client.
 
 Интерфейс:
 
 ```go
 type Client interface {
     GetPrefix(ctx context.Context, prefix string) (kv.State, error)
-    Apply(ctx context.Context, plan planner.Plan) error
+    Apply(ctx context.Context, plan planner.Result) error
 }
 ```
 
-Внутри:
+Требования:
 
-- HTTP client timeout;
-- context propagation;
-- ACL token header;
-- transaction batching;
+- использовать `context.Context`;
+- настраивать timeout;
+- token передавать через официальный client config;
+- batch operations с учётом Consul transaction limit;
 - payload size guard;
-- response parsing;
-- error redaction.
+- typed errors;
+- redaction для token/address в ошибках;
+- tests через `httptest`, если официальный client позволяет направить адрес на
+  test server.
 
-Запрещено:
+Consul adapter — единственное место, где допустимы детали Consul API и base64.
 
-- печатать table output;
-- решать dry-run поведение;
-- читать filesystem;
-- знать про Git.
+## 14. Output
 
-### `internal/output`
+Пакет `internal/output` форматирует результат.
 
-Единственное место для форматирования пользовательского вывода:
+Поддерживаем:
 
-- `summary`;
-- `table`;
-- `json`.
-
-Dry-run output должен печататься независимо от log level. `--log-level=ERROR` не
-должен скрывать результат dry-run.
-
-JSON output должен быть machine-readable и не должен включать raw KV values по
-умолчанию.
-
-### `internal/runtime`
-
-Оркестрация режимов:
-
-- `ONCE`;
-- `DRYRUN`;
-- `POLL`;
-- `HOOK`, если он остаётся в продукте.
-
-Каждый режим вызывает один и тот же use case:
-
-```go
-Sync(ctx context.Context) (*Result, error)
+```text
+summary
+table
+json
 ```
 
-`POLL` только повторяет sync по timer. `HOOK` только предоставляет HTTP trigger.
-Business logic sync не должна различаться между режимами.
+Правила:
 
-## 5. Главный use case
+- output пишет в `io.Writer`;
+- dry-run output не зависит от log level;
+- JSON output должен быть machine-readable;
+- raw KV values не включать в JSON/table по умолчанию;
+- если когда-то нужен вывод values, сделать отдельный explicit unsafe flag.
 
-Целевой сценарий должен оставаться прямым:
+Пример JSON:
 
-```go
-func (s *SyncService) Sync(ctx context.Context) (*Result, error) {
-    files, err := s.source.Files(ctx)
-    if err != nil {
-        return nil, err
-    }
-
-    desired, err := s.builder.Build(files)
-    if err != nil {
-        return nil, err
-    }
-
-    actual, err := s.consul.GetPrefix(ctx, s.prefix)
-    if err != nil {
-        return nil, err
-    }
-
-    plan := s.planner.Plan(desired, actual)
-
-    if s.dryRun {
-        return &Result{Plan: plan}, nil
-    }
-
-    if err := s.consul.Apply(ctx, plan); err != nil {
-        return nil, err
-    }
-
-    return &Result{Plan: plan}, nil
+```json
+{
+  "total": 2,
+  "inserts": 1,
+  "updates": 1,
+  "deletes": 0,
+  "operations": [
+    {"type": "insert", "key": "app/name"},
+    {"type": "update", "key": "app/port"}
+  ]
 }
 ```
 
-Если изменение делает этот сценарий сложнее, сначала объясни зачем.
+## 15. Logging
 
-## 6. Функционал, который нужно сохранять
+Использовать `log/slog`.
 
-Сохранять:
+Поддержать:
 
-- `ONCE`;
-- `DRYRUN`;
-- `POLL`, если есть реальная потребность;
-- YAML/JSON expansion;
-- arrays as JSON text;
-- deterministic ordering;
-- Consul transaction batching;
-- `allow-deletes=true|false|skip`;
-- dry-run `summary|table|json`;
-- GoReleaser release pipeline;
-- integration checks with real Consul.
-
-## 7. Функционал, который не нужно расширять без причины
-
-### Git clone
-
-Local directory должен быть основным и самым простым source mode.
-
-GitSource можно поддерживать, но не превращать его в центр приложения. Не добавляй
-сложную Git-логику, credential helpers, custom cache или retry framework без
-явного запроса.
-
-### Secrets substitution
-
-Не расширять встроенный Mustache secrets replacement.
-
-Причины:
-
-- риск утечки секретов;
-- неочевидный lifecycle секретов;
-- смешение sync tool и secret templater;
-- сложность аудита.
-
-Если нужна работа с секретами, предпочитай внешний этап: Vault, SOPS, CI secrets
-или отдельный pre-render pipeline.
-
-### HOOK mode
-
-Не усложнять `HOOK` без явной необходимости.
-
-Если изменяется HOOK:
-
-- предпочитать `POST /sync`;
-- добавлять structured JSON response;
-- не возвращать большие списки delete paths в headers;
-- иметь timeout и graceful shutdown;
-- покрывать `httptest`.
-
-## 8. Ошибки и exit codes
-
-Внутренние пакеты возвращают ошибки через `%w`.
-
-Использовать typed errors там, где вызывающий код должен принимать решение:
-
-```go
-var ErrDeleteNotAllowed = errors.New("delete not allowed")
+```text
+--log-level=debug|info|warn|error
+--log-format=text|json
 ```
 
-Проверять через:
+Логи не должны содержать:
+
+- Consul token;
+- raw KV values;
+- содержимое YAML-файлов;
+- credentials;
+- secrets.
+
+Не использовать logger для пользовательского результата dry-run. Dry-run — это
+output layer.
+
+## 16. Runtime modes
+
+Поддерживаем только:
+
+- `ONCE`;
+- `DRYRUN`.
+
+Не реализовывать:
+
+- `POLL`;
+- `HOOK`;
+- HTTP server;
+- background workers;
+- scheduler.
+
+CLI может выражать это проще:
+
+```text
+config-sync sync
+config-sync sync --dry-run
+```
+
+Отдельный enum `Mode` допустим, но не должен тащить режимы из Gonsul.
+
+## 17. Errors and exit codes
+
+Использовать typed errors.
+
+Примеры:
+
+```go
+var (
+    ErrInvalidConfig     = errors.New("invalid config")
+    ErrInvalidDocument   = errors.New("invalid document")
+    ErrDeleteNotAllowed  = errors.New("delete not allowed")
+    ErrConsulUnavailable = errors.New("consul unavailable")
+)
+```
+
+Ошибки оборачивать:
+
+```go
+fmt.Errorf("decode %s: %w", file.RelPath, err)
+```
+
+Проверять:
 
 ```go
 errors.Is(err, ErrDeleteNotAllowed)
 ```
 
-Exit code назначается только в CLI layer.
+Exit codes назначать только в CLI.
 
-Не использовать:
+Запрещено во внутренних пакетах:
 
 ```go
-errors.New(fmt.Sprintf(...))
-panic(...)
 os.Exit(...)
+panic(...)
+log.Fatal(...)
 ```
 
-во внутренних пакетах.
-
-## 9. Логи и безопасность
-
-Логи должны быть полезными, но безопасными.
-
-Запрещено логировать:
-
-- Consul ACL token;
-- Git URL credentials;
-- Docker/GitHub tokens;
-- содержимое secrets-файла;
-- raw KV values;
-- private key content.
-
-Ошибки сетевых клиентов должны проходить через redaction.
-
-Пользовательский output (`dry-run`, JSON report, table) не равен логам и не должен
-подавляться log level.
-
-## 10. Тестовая стратегия
-
-Для каждого изменения выбрать минимальный достаточный уровень тестов.
+## 18. Testing strategy
 
 ### Unit tests
 
 Обязательны для:
 
-- document flatten/serialize;
-- planner diff rules;
-- delete policy;
-- output formatters;
 - config validation;
+- LocalSource traversal and filtering;
+- YAML decode and flatten;
+- array JSON serialization;
+- null/scalar handling;
+- planner diff;
+- delete policy;
+- output summary/table/json;
 - typed errors.
 
 ### Integration tests
 
+Обязательны для Consul adapter.
+
 Использовать:
 
-- `httptest` для Consul API;
-- temporary directories для source files;
-- fake source/fake consul для application use case;
-- real Consul через Docker Compose для финальной проверки, когда меняется
-  Consul-boundary или serialization contract.
+- `httptest`;
+- context cancellation tests;
+- timeout tests;
+- transaction payload tests;
+- token header tests;
+- error response tests.
 
-### Проверки перед завершением
+Для финальной проверки можно использовать Docker Compose Consul, но unit/integration
+test suite не должен требовать Docker для каждого запуска.
+
+### Commands before completion
 
 Минимум:
 
@@ -411,100 +532,98 @@ go test ./...
 go vet ./...
 ```
 
-Если изменение затрагивает concurrency/runtime:
+Если менялся runtime/context:
 
 ```bash
 go test -race ./...
 ```
 
-Если изменение затрагивает markdown:
-
-```bash
-make markdownlint
-```
-
-Если изменение затрагивает release:
+Если менялся release pipeline:
 
 ```bash
 goreleaser check
 goreleaser build --snapshot --clean
 ```
 
-## 11. Документация
+## 19. Documentation
 
-Документацию обновлять вместе с изменением поведения.
+Документировать:
 
-Обязательно документировать:
-
-- новые flags;
-- изменение default behavior;
-- формат dry-run output;
-- contract хранения arrays;
+- install/build;
+- CLI flags;
+- YAML contract;
+- array storage as JSON text;
+- delete policy;
+- dry-run formats;
 - exit codes;
-- release procedure;
-- known compatibility risks.
+- examples;
+- Consul permissions;
+- release process.
 
-Markdown должен проходить `markdownlint.config`. Держать строки в пределах лимита
-проекта.
+Документация должна быть понятной без знания Gonsul.
 
-## 12. Git и коммиты
+## 20. Git and commits
 
 Делать маленькие тематические коммиты.
 
-Рекомендуемый стиль:
+Примеры:
 
 ```text
-test(document): cover YAML array serialization
-fix(document): serialize arrays as JSON
-refactor(planner): isolate delete policy
-feat(output): add JSON dry-run output
-docs: document dry-run formats
-ci: add goreleaser snapshot checks
+feat(source): add local YAML source
+test(document): cover array serialization
+fix(planner): respect delete skip policy
+feat(output): add JSON dry-run format
+docs: document YAML flattening contract
+ci: add release snapshot workflow
 ```
 
 Не смешивать:
 
-- dependency upgrades и feature work;
-- refactoring и behavior change;
+- refactor и behavior change;
+- dependency upgrade и feature;
 - docs-only и production code;
-- release pipeline fixes и app logic fixes.
+- release fixes и application logic.
 
-## 13. Definition of Done
+## 21. Definition of Done
 
 Задача готова, если:
 
-- понятна причина изменения;
-- изменение находится в правильном architectural layer;
-- нет лишнего coupling между source/document/planner/consul/output;
-- добавлены или обновлены тесты;
-- public behavior задокументирован;
-- ошибки не теряют context;
-- секреты не логируются;
-- output не зависит случайно от log level;
-- выполнены релевантные проверки;
+- изменение находится в правильном слое;
+- каждый слой остаётся изолированным и тестируемым;
+- нет GitSource, POLL, HOOK или secrets substitution;
+- context и timeout используются на IO-boundary;
+- ошибки typed и обёрнуты через `%w`;
+- output не зависит от log level;
+- raw KV values не попадают в dry-run JSON;
+- добавлены релевантные тесты;
+- обновлена документация при изменении поведения;
+- выполнены проверки;
 - итоговый отчёт содержит изменённые файлы, проверки и риски.
 
-## 14. Запреты
+## 22. Запреты
 
-Запрещено без отдельного согласования:
+Запрещено:
 
-- переписывать весь проект;
-- добавлять framework ради одной функции;
-- добавлять новый major dependency без аудита;
-- менять storage contract массивов;
-- раскрывать KV values в dry-run JSON по умолчанию;
-- менять default delete behavior без migration note;
-- удалять существующие тесты ради зелёного CI;
-- использовать force push вместо `--force-with-lease`;
-- создавать или перезаписывать опубликованные теги без явного решения.
+- переносить Gonsul целиком;
+- добавлять Git clone;
+- добавлять POLL;
+- добавлять HOOK;
+- добавлять secrets substitution;
+- делать большой config getter interface;
+- использовать неофициальный Consul client без причины;
+- формировать JSON вручную;
+- логировать токены или raw KV values;
+- смешивать stdout output и logs;
+- добавлять framework без реальной пользы;
+- усложнять MVP заранее.
 
-## 15. Практический ориентир
+## 23. Главный ориентир
 
-Если есть сомнение, выбирай самый простой путь, который сохраняет pipeline:
+Если сомневаешься, возвращайся к pipeline:
 
 ```text
-source -> document -> kv state -> planner -> consul -> output
+LocalSource -> YAML Document Builder -> KV State -> Planner -> Consul Client -> Output
 ```
 
-Хорошее изменение делает один слой понятнее и не заставляет остальные слои знать
+Хорошее изменение делает один этап проще и не заставляет соседние этапы знать
 лишние детали.
