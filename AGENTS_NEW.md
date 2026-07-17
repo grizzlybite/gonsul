@@ -33,7 +33,7 @@ MVP:
 
 - читать только локальный каталог;
 - поддерживать YAML и `.yml`;
-- разворачивать YAML object в Consul KV paths;
+- поддерживать два режима записи YAML: `flatten` и `raw`;
 - хранить scalar values как строки;
 - хранить YAML arrays как compact JSON text;
 - сравнивать desired state с actual Consul state;
@@ -100,7 +100,7 @@ parse config
 create context with timeout/cancel
 read local files
 decode YAML
-flatten YAML into desired KV state
+build desired KV state according to yaml mode
 read actual Consul KV state
 build plan
 render dry-run or apply plan
@@ -162,6 +162,7 @@ config-sync version
 --consul-address
 --consul-token
 --consul-prefix
+--yaml-mode=flatten|raw
 --dry-run
 --output=summary|table|json
 --allow-deletes=false|true|skip
@@ -253,9 +254,26 @@ type File struct {
 
 ## 10. Document builder
 
-Пакет `internal/document` отвечает за YAML decode, validation и flatten.
+Пакет `internal/document` отвечает за построение desired KV state из YAML-файлов.
 
-Контракт YAML:
+Поддерживаемые режимы:
+
+- `flatten` — разобрать YAML object и развернуть его в набор Consul KV paths;
+- `raw` — записать каждый YAML-файл целиком в один Consul KV value.
+
+`flatten` удобен для приложений, которые читают отдельные ключи из Consul.
+`raw` нужен для приложений, которые хотят получить исходный YAML-документ целиком.
+
+Режим выбирается флагом:
+
+```text
+--yaml-mode=flatten|raw
+```
+
+Default должен быть явно описан в документации. Если нет требований обратной
+совместимости, предпочитать `flatten` как более полезный режим для Consul KV.
+
+### `flatten` contract
 
 - root document должен быть object;
 - object keys становятся сегментами Consul path;
@@ -264,6 +282,44 @@ type File struct {
 - arrays сериализуются через `encoding/json`;
 - порядок ключей детерминированный;
 - unsupported YAML types возвращают typed error.
+
+Например:
+
+```yaml
+app:
+  name: demo
+  ports:
+    - 8080
+    - 9090
+```
+
+становится:
+
+```text
+app/name  -> demo
+app/ports -> [8080,9090]
+```
+
+### `raw` contract
+
+- YAML не парсится и не валидируется как структура;
+- содержимое файла записывается как bytes/string без изменения;
+- один YAML-файл становится одним Consul KV key;
+- key строится из относительного пути файла;
+- расширение файла можно сохранять или удалять только через явный option;
+- порядок файлов детерминированный.
+
+Например файл `services/app.yaml` в raw mode становится одним ключом:
+
+```text
+services/app -> <original YAML bytes>
+```
+
+Если включено сохранение расширения:
+
+```text
+services/app.yaml -> <original YAML bytes>
+```
 
 Запрещено:
 
@@ -288,6 +344,17 @@ type Builder struct {
 }
 
 func (b *Builder) BuildState(files []source.File) (kv.State, error)
+```
+
+`Options` должен явно содержать YAML mode:
+
+```go
+type YAMLMode string
+
+const (
+    YAMLModeFlatten YAMLMode = "flatten"
+    YAMLModeRaw     YAMLMode = "raw"
+)
 ```
 
 ## 11. KV domain
@@ -498,7 +565,8 @@ log.Fatal(...)
 
 - config validation;
 - LocalSource traversal and filtering;
-- YAML decode and flatten;
+- YAML raw mode;
+- YAML flatten mode;
 - array JSON serialization;
 - null/scalar handling;
 - planner diff;
@@ -552,6 +620,7 @@ goreleaser build --snapshot --clean
 - install/build;
 - CLI flags;
 - YAML contract;
+- `--yaml-mode=flatten|raw`;
 - array storage as JSON text;
 - delete policy;
 - dry-run formats;
@@ -574,6 +643,7 @@ test(document): cover array serialization
 fix(planner): respect delete skip policy
 feat(output): add JSON dry-run format
 docs: document YAML flattening contract
+docs: document raw YAML mode
 ci: add release snapshot workflow
 ```
 
@@ -593,6 +663,7 @@ ci: add release snapshot workflow
 - нет GitSource, POLL, HOOK или secrets substitution;
 - context и timeout используются на IO-boundary;
 - ошибки typed и обёрнуты через `%w`;
+- `raw` и `flatten` режимы имеют отдельные тесты;
 - output не зависит от log level;
 - raw KV values не попадают в dry-run JSON;
 - добавлены релевантные тесты;
