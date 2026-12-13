@@ -81,6 +81,10 @@ func (e *exporter) parseFile(filePath string, value string, localData map[string
 
 	// Check if the file is YAML.
 	if isYAMLExtension(ext) {
+		if strings.Trim(value, " \t\r\n") == "" {
+			return nil
+		}
+
 		if e.config.ShouldExpandYAML() {
 			if err := e.expandYAML(cleanedPath, value, localData); err != nil {
 				return err
