@@ -1,6 +1,6 @@
 FROM golang:1.26.12-alpine AS build
 
-ARG VERSION=1.0.8
+ARG VERSION=1.0.9
 ARG BUILD_DATE=unknown
 
 WORKDIR /src
