@@ -56,7 +56,7 @@ deps-audit:
 
 vulncheck:
 	@echo "=== Running vulnerability scan ==="
-	GOTOOLCHAIN=go1.26.5 go run golang.org/x/vuln/cmd/govulncheck@latest ./...
+	GOTOOLCHAIN=go1.26.12 go run golang.org/x/vuln/cmd/govulncheck@latest ./...
 	@echo "=== Done ==="
 
 # Launches our environment

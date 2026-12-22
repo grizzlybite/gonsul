@@ -1,8 +1,6 @@
 module github.com/grizzlybite/gonsul
 
-go 1.26
-
-toolchain go1.26.5
+go 1.26.12
 
 require (
 	github.com/cbroglie/mustache v1.4.0
