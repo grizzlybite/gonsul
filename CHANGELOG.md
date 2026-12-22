@@ -1,5 +1,18 @@
 # Changelog
 
+## v1.0.8 - 2026-12-22
+
+- Gonsul собран на Go 1.26.12.
+- В сборку образа для РЕД ОС 8 добавлен `yq` без документации и кэша DNF.
+
+## v1.0.7 - 2026-12-13
+
+### Fixed
+
+- Skip empty and whitespace-only `.yaml` and `.yml` files in expanded and raw
+  mode so other configuration files can still sync. Existing Consul keys from
+  a skipped file are subject to the configured deletion policy.
+
 ## v1.0.6 - 2026-07-17
 
 ### Added

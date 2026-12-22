@@ -76,6 +76,10 @@ description.
 
 ## Expanded JSON and YAML Contract
 
+Empty `.yaml` and `.yml` files, including files with only spaces, tabs or line breaks, are skipped
+in both expanded and raw mode. They contribute no desired KV keys. Existing keys from a skipped
+file are subject to the configured [deletion policy](#--allow-deletes).
+
 When `--expand-json=true` or `--expand-yaml=true` is enabled, the root document must be an object.
 Each nested object key is appended to the generated Consul KV path, and leaf values are stored as
 strings because Consul KV stores bytes, not native JSON or YAML types.

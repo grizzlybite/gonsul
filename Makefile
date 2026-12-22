@@ -10,6 +10,10 @@ APP_BINARY=bin/gonsul
 VERSION=$(shell git describe --abbrev=0 --always --tags)
 BUILD_DATE=$(shell date -u +%Y%m%d.%H%M%S)
 
+REDOS_VERSION=$(patsubst v%,%,$(strip $(TAG)))
+REDOS_IMAGE=images.digitalms.ru/inovus/gonsul:v$(REDOS_VERSION)
+REDOS_PLATFORM ?= linux/amd64
+
 # Setup the -ldflags option for go build here, interpolate the variable values
 LDFLAGS_APP=-ldflags "-X github.com/grizzlybite/gonsul/app.Version=${VERSION} -X github.com/grizzlybite/gonsul/app.BuildDate=${BUILD_DATE}"
 
@@ -18,6 +22,16 @@ build:
 	@echo "=== Building SRV ==="
 	go build ${LDFLAGS_APP} -a -installsuffix cgo -o ${APP_BINARY} ${APP}
 	@echo "=== Done ==="
+
+.PHONY: build-redos8 publish-redos8
+build-redos8:
+	@test -n "$(REDOS_VERSION)" || { echo "Set TAG, for example TAG=1.0.8"; exit 1; }
+	docker build --file Dockerfile.redos8 --platform "$(REDOS_PLATFORM)" \
+		--build-arg "VERSION=$(REDOS_VERSION)" --build-arg "BUILD_DATE=$(BUILD_DATE)" \
+		--tag "$(REDOS_IMAGE)" .
+
+publish-redos8: build-redos8
+	docker push "$(REDOS_IMAGE)"
 
 # Generates the needed mocks
 GOPATH?=${HOME}/go
@@ -56,7 +70,7 @@ deps-audit:
 
 vulncheck:
 	@echo "=== Running vulnerability scan ==="
-	GOTOOLCHAIN=go1.26.5 go run golang.org/x/vuln/cmd/govulncheck@latest ./...
+	GOTOOLCHAIN=go1.26.12 go run golang.org/x/vuln/cmd/govulncheck@latest ./...
 	@echo "=== Done ==="
 
 # Launches our environment
