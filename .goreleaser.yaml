@@ -41,6 +41,21 @@ archives:
       - README.md
       - CHANGELOG.md
       - LICENCE.md
+  - id: redos8
+    ids:
+      - gonsul
+    formats:
+      - tar.gz
+    format_overrides:
+      - goos: darwin
+        formats: [none]
+      - goos: windows
+        formats: [none]
+    name_template: '{{ .ProjectName }}_{{ .Version }}_redos8_{{ .Arch }}'
+    files:
+      - README.md
+      - CHANGELOG.md
+      - LICENCE.md
 
 checksum:
   name_template: checksums.txt

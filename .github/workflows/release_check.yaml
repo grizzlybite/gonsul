@@ -39,4 +39,4 @@ jobs:
         with:
           distribution: goreleaser
           version: '~> v2'
-          args: build --snapshot --clean
+          args: release --snapshot --clean --skip=docker

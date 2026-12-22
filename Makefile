@@ -10,6 +10,7 @@ APP_BINARY=bin/gonsul
 VERSION=$(shell git describe --abbrev=0 --always --tags)
 BUILD_DATE=$(shell date -u +%Y%m%d.%H%M%S)
 
+TAG ?= $(shell git describe --abbrev=0 --tags --match 'v[0-9]*' HEAD 2>/dev/null)
 REDOS_VERSION=$(patsubst v%,%,$(strip $(TAG)))
 REDOS_IMAGE=images.digitalms.ru/inovus/gonsul:v$(REDOS_VERSION)
 REDOS_PLATFORM ?= linux/amd64

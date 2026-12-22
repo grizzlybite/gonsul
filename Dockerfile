@@ -13,7 +13,7 @@ RUN make build VERSION=${VERSION} BUILD_DATE=${BUILD_DATE}
 
 FROM alpine:3.22
 
-RUN apk --no-cache add ca-certificates curl && \
+RUN apk --no-cache add ca-certificates curl yq-go && \
     adduser -D -s /sbin/nologin gonsul
 COPY --from=build /src/bin/gonsul /usr/bin/gonsul
 
