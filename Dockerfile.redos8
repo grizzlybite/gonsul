@@ -28,12 +28,14 @@ RUN dnf -y --setopt=tsflags=nodocs --setopt=install_weak_deps=False install yq \
 FROM registry.red-soft.ru/redos8c/ubi-micro:8.0-261222
 
 COPY redos8/anchors/ /etc/pki/ca-trust/source/anchors/
-RUN update-ca-trust
+RUN update-ca-trust \
+    && install -d -m 0750 -o 10001 -g 0 /home/gonsul
 
 COPY --from=yq-package /usr/bin/yq /bin/yq
 COPY --from=yq-package /usr/share/licenses/yq/ /usr/share/licenses/yq/
 COPY --from=build --chown=10001:0 /out/gonsul /usr/local/bin/gonsul
 
+ENV HOME=/home/gonsul
 USER 10001
 
 ENTRYPOINT ["/usr/local/bin/gonsul"]
