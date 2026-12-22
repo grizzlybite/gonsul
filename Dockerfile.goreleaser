@@ -1,7 +1,7 @@
 FROM alpine:3.22
 
-RUN apk --no-cache add ca-certificates && \
-    adduser -D -H -s /sbin/nologin gonsul
+RUN apk --no-cache add ca-certificates curl && \
+    adduser -D -s /sbin/nologin gonsul
 
 ARG TARGETPLATFORM
 COPY ${TARGETPLATFORM}/gonsul /usr/bin/gonsul
